@@ -14,6 +14,7 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network Sql)
 add_library(scan_core STATIC
     signalmodel.h signalmodel.cpp
     device.h device.cpp
+    scanworker.h scanworker.cpp
     session.h session.cpp)
 target_link_libraries(scan_core PUBLIC Qt6::Network Qt6::Sql)
 target_include_directories(scan_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

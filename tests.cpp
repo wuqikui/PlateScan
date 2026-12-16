@@ -49,10 +49,49 @@ private slots:
         task.reference = pulse(0, 42);
         for (int i = 0; i < task.grid.size(); ++i) {
             const int id = task.grid.pointAt(i);
-            task.append(id, simulate(task.grid.x(id), task.grid.y(id), 1));
+            const auto wave = simulate(task.grid.x(id), task.grid.y(id), 1);
+            task.append(id, {wave, analyze(*task.reference, wave)});
         }
         QCOMPARE(task.measured, 651);
         QCOMPARE(task.good, 648);
+    }
+
+    void pendingCommit()
+    {
+        QTemporaryDir dir;
+        const auto file = dir.filePath("pending.sqlite");
+        qint64 key = 0;
+        {
+            Session s;
+            QVERIFY(s.open(file).isEmpty());
+            // 在主线程尚未处理回执时断线，不能立即允许新任务覆盖当前任务。
+            connect(&s, &Session::frameQueued, &s, [&](int id) {
+                if (id != 0) return;
+                s.breakLink();
+                QCOMPARE(s.state(), Session::Pausing);
+                QCOMPARE(s.task().measured, 0);
+                s.reset(20);
+                QCOMPARE(s.task().grid.step, 10);
+            });
+            s.start("在途提交");
+            key = s.task().key;
+            QTRY_COMPARE_WITH_TIMEOUT(s.state(), Session::Idle, 7000);
+            QCOMPARE(s.task().measured, 1);
+
+            // 第二帧投递后直接退出局部事件循环，模拟关闭窗口时不再处理 GUI 回执。
+            QEventLoop loop;
+            connect(&s, &Session::frameQueued, &loop, [&](int id) {
+                if (id == 1) loop.quit();
+            });
+            QTimer::singleShot(7000, &loop, [&] { loop.exit(1); });
+            s.start({});
+            QCOMPARE(loop.exec(), 0);
+        }
+        Session reopened;
+        QVERIFY(reopened.open(file).isEmpty());
+        QVERIFY(reopened.load(key));
+        QCOMPARE(reopened.task().measured, 2);
+        QCOMPARE(reopened.task().points[1].size(), 1u);
     }
 
     void recovery()
@@ -118,7 +157,7 @@ private slots:
         start->click();
         QTRY_VERIFY_WITH_TIMEOUT(s.task().measured >= 4, 7000);
         link->click();
-        QCOMPARE(s.state(), Session::Idle);
+        QTRY_COMPARE(s.state(), Session::Idle);
         QVERIFY(!s.connected());
         start->click();
         QTRY_COMPARE_WITH_TIMEOUT(s.state(), Session::Idle, 60000);

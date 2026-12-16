@@ -1,10 +1,11 @@
 #pragma once
 #include "device.h"
-#include <QSqlDatabase>
+#include <QThread>
 #include <deque>
 #include <optional>
 
 namespace scan {
+class ScanWorker;
 struct Task {
     qint64 key = 0;
     QString name;
@@ -13,7 +14,7 @@ struct Task {
     std::vector<History> points;
     int measured = 0, good = 0;
     explicit Task(int step = 10) : grid{step}, points(grid.size()) {}
-    void append(int id, const Wave &wave);
+    void append(int id, const Reading &reading);
 };
 
 class Session final : public QObject {
@@ -33,11 +34,16 @@ public:
     State state() const { return status; }
     bool connected() const { return device.connected(); }
 signals:
+    void frameQueued(int id); // 仅表示已投递，不能用作已保存计数
     void changed(int latestPoint = -1);
     void notice(QString text);
 private:
     Device device;
-    QSqlDatabase db;
+    QThread processing;
+    ScanWorker *worker;
+    bool saving = false;
+    QString deferredStop;
+    void committed(int id, const Reading &reading, const QString &error);
     Task current;
     State status = Idle;
     std::deque<int> queue;
