@@ -1,0 +1,6 @@
+/build*/
+*.user*
+/.qtcreator/
+*.sqlite*
+/out/
+/板材超声扫查上位机-立项草案.md
