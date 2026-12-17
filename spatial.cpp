@@ -33,10 +33,13 @@ Raster reconstruct(Grid g, const Series &nodes, bool idw, int density,
     Raster out{300*density+1,200*density+1,{}};
     out.values.resize(size_t(out.width)*out.height);
     const double spacing = density*g.step;
-    // 每块独占连续 16 行；直接从整数坐标求位置，防止累加误差把测点挪到空洞里。
-    const bool ok = parallelFor((out.height+15)/16,threads,cancel,[&](int block) {
-        const int end = std::min(out.height,block*16+16);
-        for (int y = block*16; y < end && !cancel; ++y) {
+    // 每块独占连续行。直接从整数坐标求位置，防止累加误差把测点挪到空洞里。
+    constexpr int rowsPerBlock = 16;
+    const int blocks = (out.height + rowsPerBlock - 1) / rowsPerBlock;
+    const bool ok = parallelFor(blocks, threads, cancel, [&](int block) {
+        const int first = block * rowsPerBlock;
+        const int end = std::min(out.height, first + rowsPerBlock);
+        for (int y = first; y < end && !cancel; ++y) {
             auto *line = out.values.data()+y*out.width;
             for (int x = 0; x < out.width; ++x)
                 line[x] = float(interpolate(g,nodes,x/spacing,y/spacing,idw));

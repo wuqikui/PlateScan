@@ -10,6 +10,13 @@
 #include <future>
 
 namespace scan {
+namespace {
+// 分析记录的二进制格式版本，与 SQLite 表结构和 QDataStream 版本相互独立。
+constexpr quint32 formatV11 = 0x01010001;
+constexpr quint32 formatV12 = 0x01020001;
+constexpr int pointsPerBatch = 128;
+} // namespace
+
 Entries ScanWorker::versions(qint64 task)
 {
     QSqlQuery q(db);
@@ -31,8 +38,9 @@ QString ScanWorker::run(Analysis &job, Spec spec, const Wave &ref, const std::at
     const int threads = job.threads;
     std::future<std::vector<Reading>> pending;
     int completed = 0;
-    for (int first = 0; ; first += 128) {
-        const int end = std::min(first+128,total);
+    // 最后一轮没有新输入，仍需取回上一批结果后才能提交。
+    for (int first = 0; ; first += pointsPerBatch) {
+        const int end = std::min(first + pointsPerBatch, total);
         std::vector<Wave> inputs;
         for (int j = first; j < end; ++j) {
             if (cancel) return aborted;
@@ -43,7 +51,8 @@ QString ScanWorker::run(Analysis &job, Spec spec, const Wave &ref, const std::at
         if (pending.valid()) {
             const auto results = pending.get();
             if (cancel) return aborted;
-            if (results.size() != size_t(std::min(first,total)-completed)) return "计算未完成";
+            const int expected = std::min(first, total) - completed;
+            if (results.size() != size_t(expected)) return "计算未完成";
             for (const auto &reading : results) job.rows[completed++].revised = reading;
             if (notify.elapsed() >= 100) { emit progress(completed); notify.restart(); }
         }
@@ -60,7 +69,7 @@ QString ScanWorker::run(Analysis &job, Spec spec, const Wave &ref, const std::at
     QDataStream out(&data, QIODevice::WriteOnly);
     out.setVersion(QDataStream::Qt_6_5);
     const auto &s = job.settings;
-    out << quint32(0x01020001) << s.begin << s.width << s.radius << s.threshold << s.cutoff
+    out << formatV12 << s.begin << s.width << s.radius << s.threshold << s.cutoff
         << job.threads << total;
     for (const auto &row : job.rows) {
         const auto &v = row.revised;
@@ -101,8 +110,9 @@ bool ScanWorker::readVersion(qint64 key, const Task &task, Analysis &out)
     int total = 0;
     auto &s = out.settings;
     in >> version >> s.begin >> s.width >> s.radius >> s.threshold >> s.cutoff >> out.threads >> total;
-    out.hasSpectrum = version == 0x01020001;
-    if ((!out.hasSpectrum && version != 0x01010001) || !s.valid(task.spec.length) || total < 1 ||
+    if (version != formatV11 && version != formatV12) return false;
+    out.hasSpectrum = version == formatV12;
+    if (!s.valid(task.spec.length) || total < 1 ||
         total > task.measured || out.threads < 1 || out.threads > 8) return false;
     int previous = -1;
     for (int i = 0; i < total; ++i) {

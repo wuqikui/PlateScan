@@ -19,6 +19,28 @@
 
 using namespace scan;
 
+namespace {
+// 名称、物理量和数据来源一起维护，调整下拉框顺序时无需同步修改下标判断。
+struct MapLayer {
+    const char *title;
+    Quantity quantity;
+    bool useOriginal = false; // 原始频谱也存放在重算摘要中
+};
+constexpr MapLayer layers[]{
+    {"本版重算  ·  声时差", Quantity::Delay},
+    {"同批原始  ·  声时差", Quantity::Delay, true},
+    {"本版重算  ·  信号质量", Quantity::Quality},
+    {"同批原始  ·  信号质量", Quantity::Quality, true},
+    {"本版重算  ·  模拟应力", Quantity::Stress},
+    {"应力梯度  ·  X 分量", Quantity::Dx},
+    {"应力梯度  ·  Y 分量", Quantity::Dy},
+    {"应力梯度  ·  幅值", Quantity::Magnitude},
+    {"原始频谱  ·  主频", Quantity::Peak},
+    {"原始频谱  ·  质心", Quantity::Centroid},
+    {"原始频谱  ·  30–34 MHz 占比", Quantity::Band}
+};
+} // namespace
+
 // 同一条原始帧在相同坐标系下与 FIR 输出叠加。单帧幅度谱与整组功率谱分开展示。
 class SignalPreview final : public QWidget {
 public:
@@ -161,11 +183,7 @@ AnalysisDialog::AnalysisDialog(Session &s, int selected, QWidget *parent)
     mapLayout->addLayout(tools);
     tools->addWidget(mapSource = new QComboBox,1);
     mapSource->setObjectName("quantity");
-    mapSource->addItems({"本版重算  ·  声时差", "同批原始  ·  声时差",
-                         "本版重算  ·  信号质量", "同批原始  ·  信号质量",
-                         "本版重算  ·  模拟应力", "应力梯度  ·  X 分量", "应力梯度  ·  Y 分量",
-                         "应力梯度  ·  幅值", "原始频谱  ·  主频", "原始频谱  ·  质心",
-                         "原始频谱  ·  30–34 MHz 占比"});
+    for (const auto &layer : layers) mapSource->addItem(layer.title);
     tools->addWidget(method = new QComboBox);
     method->setObjectName("interpolation");
     method->addItems({"离散测点","双线性","局部 IDW"});
@@ -382,16 +400,15 @@ void AnalysisDialog::showVersion()
 
 void AnalysisDialog::updateField()
 {
+    const int index = mapSource->currentIndex();
+    if (index < 0 || index >= int(std::size(layers))) return;
+    const auto &layer = layers[index];
     // 只用快照内的尝试号与摘要，补扫后再打开旧分析也不会混入新数据。
     field = Task(session.task().grid.step);
-    const int index = mapSource->currentIndex();
     const auto &job = session.analysis();
     for (const auto &row : job.rows)
-        field.append(row.point, index == 1 || index == 3 ? row.original : row.revised);
-    constexpr Quantity modes[]{Quantity::Delay,Quantity::Delay,Quantity::Quality,Quantity::Quality,
-        Quantity::Stress,Quantity::Dx,Quantity::Dy,Quantity::Magnitude,
-        Quantity::Peak,Quantity::Centroid,Quantity::Band};
-    map->mode = modes[index];
+        field.append(row.point, layer.useOriginal ? row.original : row.revised);
+    map->mode = layer.quantity;
     const bool spectral = map->mode >= Quantity::Peak;
     method->setEnabled(map->mode != Quantity::Quality && (!spectral || job.hasSpectrum));
     const int interpolation = method->isEnabled() ? method->currentIndex() : 0;
