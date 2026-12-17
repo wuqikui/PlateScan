@@ -20,14 +20,15 @@ private:
     Trace *trace;
     Profile *profile;
     QLineEdit *name;
-    QComboBox *step, *attempt, *mode;
+    QComboBox *step, *attempt, *mode, *sampling, *layer;
     QLabel *state, *progress, *point, *delay, *quality, *info;
     QProgressBar *bar;
-    QPushButton *start, *retry, *archive, *fresh, *save, *link;
+    QPushButton *start, *retry, *archive, *fresh, *save, *link, *analyze;
     int selected = -1;
     void refresh(int latest);
     void select(int id);
     void showResult();
     void browse();
+    void loaded(bool ok);
     void exportFile(bool pdf);
 };

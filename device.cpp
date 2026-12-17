@@ -5,22 +5,38 @@
 
 namespace scan {
 namespace {
-// 固定长度大端帧。请求为 6 个 32 位字段，响应原样回显请求，附采样及校验。
-constexpr quint32 magic = 0x50530101;
-constexpr int headerSize = 24;
-constexpr int frameSize = headerSize + 512*2 + 2;
+constexpr quint32 magic = 0x50530201;
+constexpr int headerSize = 40;
+quint32 field(QByteArrayView bytes, int index)
+{
+    return qFromBigEndian<quint32>(bytes.data() + 4*index);
+}
+} // namespace
 
-QByteArray pack(quint32 serial, int id, int x, int y, int attempt)
+QByteArray requestHeader(quint32 serial, int id, int x, int y, int attempt, Spec spec, int repeat)
 {
     QByteArray bytes(headerSize, Qt::Uninitialized);
     int offset = 0;
-    for (quint32 value : {magic, serial, quint32(id+1), quint32(x), quint32(y), quint32(attempt)}) {
+    for (quint32 value : {magic, serial, quint32(id+1), quint32(x), quint32(y), quint32(attempt),
+                          quint32(spec.length), quint32(spec.repeats), quint32(spec.interference),
+                          quint32(repeat)}) {
         qToBigEndian(value, bytes.data() + offset);
         offset += 4;
     }
     return bytes;
 }
-} // namespace
+
+bool decodeFrame(QByteArrayView bytes, QByteArrayView expected, Wave &out)
+{
+    if (expected.size() != headerSize || !bytes.startsWith(expected)) return false;
+    const auto n = field(expected, 6);
+    if ((n != 512 && n != 4096) || bytes.size() != headerSize + n*2 + 2 ||
+        qChecksum(bytes.first(bytes.size()-2)) != qFromBigEndian<quint16>(bytes.data()+bytes.size()-2))
+        return false;
+    out.resize(n);
+    qFromBigEndian<qint16>(bytes.data()+headerSize, n, out.data());
+    return true;
+}
 
 int runSimulator(quint16 port)
 {
@@ -31,18 +47,28 @@ int runSimulator(quint16 port)
     QObject::connect(&link, &QTcpSocket::readyRead, &link, [&] {
         if (link.bytesAvailable() < headerSize) return;
         const auto header = link.read(headerSize);
-        const auto field = [&](int index) { return qFromBigEndian<quint32>(header.data() + 4*index); };
-        if (field(0) != magic || field(2) > 2501 || field(3) > 300 ||
-            field(4) > 200 || field(5) > 1000) {
+        const Spec spec{int(field(header, 6)), int(field(header, 7)), field(header, 8) != 0};
+        if (field(header, 0) != magic || field(header, 2) > 2501 || field(header, 3) > 300 ||
+            field(header, 4) > 200 || field(header, 5) > 1000 || !spec.valid() ||
+            field(header, 9) != 0) {
             link.abort();
             return;
         }
-        const auto wave = field(2) == 0 ? pulse(0, 42) : simulate(field(3), field(4), field(5));
-        QByteArray reply = header;
-        reply.resize(frameSize);
-        qToBigEndian<qint16>(wave.data(), wave.size(), reply.data() + headerSize);
-        const auto crc = qChecksum(QByteArrayView(reply).first(frameSize-2));
-        qToBigEndian(crc, reply.data() + frameSize-2);
+        // 一次定位触发一组采集。每帧带独立帧号和 CRC，无须为每帧再等一次 TCP 往返。
+        const int frameSize = headerSize + spec.length*2 + 2;
+        QByteArray reply;
+        reply.reserve(frameSize * spec.repeats);
+        for (int i = 0; i < spec.repeats; ++i) {
+            const auto wave = field(header, 2) == 0 ? pulse(0, 42, 12000, spec.length) :
+                simulate(field(header, 3), field(header, 4), field(header, 5), spec, i);
+            QByteArray frame = header;
+            frame.resize(frameSize);
+            qToBigEndian(quint32(i), frame.data()+36);
+            qToBigEndian<qint16>(wave.data(), wave.size(), frame.data() + headerSize);
+            const auto crc = qChecksum(QByteArrayView(frame).first(frameSize-2));
+            qToBigEndian(crc, frame.data() + frameSize-2);
+            reply.append(frame);
+        }
         // 模拟定位和采集耗时；事件循环在等待期间仍可响应断开。
         QTimer::singleShot(24, &link, [&link, reply] { link.write(reply); });
     });
@@ -62,7 +88,7 @@ Device::Device(QObject *parent) : QObject(parent)
         socket = listener.nextPendingConnection();
         listener.close();
         deadline.stop();
-        socket->setReadBufferSize(frameSize + 1);
+        socket->setReadBufferSize(8*(headerSize + 4096*2 + 2));
         connect(socket, &QTcpSocket::readyRead, this, &Device::readFrame);
         connect(socket, &QTcpSocket::disconnected, this, [this] { fail("设备连接中断"); });
         emit ready();
@@ -91,6 +117,7 @@ void Device::disconnectSimulator()
     deadline.stop();
     listener.close();
     pending.clear();
+    group.clear();
     if (socket) {
         socket->disconnect(this);
         socket->abort();
@@ -98,9 +125,11 @@ void Device::disconnectSimulator()
         socket = nullptr;
     }
     // 仅回收由本对象拉起的子进程。正常退出由 TCP 断开触发。
-    if (child.state() != QProcess::NotRunning && !child.waitForFinished(300)) {
+    if (child.state() == QProcess::NotRunning) return;
+    child.waitForFinished(1000);
+    if (child.state() != QProcess::NotRunning) {
         child.kill();
-        child.waitForFinished(500);
+        child.waitForFinished(3000);
     }
 }
 
@@ -110,31 +139,41 @@ void Device::fail(const QString &message)
     emit failed(message);
 }
 
-void Device::request(int id, int x, int y, int attempt)
+void Device::request(int id, int x, int y, int attempt, Spec config)
 {
-    if (!socket || !pending.isEmpty()) {
+    if (!config.valid() || !socket || !pending.isEmpty()) {
         fail("设备未就绪或上一请求尚未结束");
         return;
     }
-    pending = pack(++serial, id, x, y, attempt);
+    spec = config;
+    group.clear();
+    group.reserve(spec.length * spec.repeats);
+    repeat = 0;
+    pending = requestHeader(++serial, id, x, y, attempt, spec, repeat);
     deadline.start();
     if (socket->write(pending) != pending.size()) fail("指令发送失败");
 }
 
 void Device::readFrame()
 {
-    if (socket->bytesAvailable() < frameSize) return;
-    const auto data = socket->read(frameSize);
-    if (pending.isEmpty() || !data.startsWith(pending) ||
-        qChecksum(QByteArrayView(data).first(frameSize-2)) !=
-        qFromBigEndian<quint16>(data.constData() + frameSize-2)) {
-        fail("采集帧序号、坐标或校验不匹配");
-        return;
-    }
+    if (pending.isEmpty()) { fail("收到非预期采集帧"); return; }
+    const int frameSize = headerSize + spec.length*2 + 2;
     Wave wave;
-    qFromBigEndian<qint16>(data.constData()+headerSize, wave.size(), wave.data());
+    while (repeat < spec.repeats) {
+        if (socket->bytesAvailable() < headerSize) return;
+        qToBigEndian(quint32(repeat), pending.data()+36);
+        if (socket->peek(headerSize) != pending) { fail("采集帧身份或采样规格不匹配"); return; }
+        if (socket->bytesAvailable() < frameSize) return;
+        if (!decodeFrame(socket->read(frameSize), pending, wave)) {
+            fail("采集帧长度或校验错误");
+            return;
+        }
+        group.insert(group.end(), wave.begin(), wave.end());
+        ++repeat;
+    }
+    if (socket->bytesAvailable()) { fail("收到多余采集数据"); return; }
     pending.clear();
     deadline.stop();
-    emit received(wave);
+    emit received(group);
 }
 } // namespace scan

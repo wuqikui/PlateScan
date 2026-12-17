@@ -73,8 +73,8 @@ bool writePdf(const scan::Session &session, QIODevice &file, int mode)
     const QStringList titles{"声时差分布", "模拟应力分布", "信号质量分布"};
     text(26, 271, titles.at(mode), 23, true);
     text(367, 270, "坐标单位 mm     灰色未测     黄斜线待复测", 17);
-    PlateMap map(session);
-    map.mode = mode;
+    PlateMap map(t);
+    map.mode = scan::Quantity(mode);
     map.resize(900, 540);
     p.drawPixmap(QRect(0, 305, 900, 540), map.grab());
 
@@ -91,7 +91,8 @@ bool writePdf(const scan::Session &session, QIODevice &file, int mode)
     if (t.measured-t.good > 4) text(26, 1092, "其余测点请查看 CSV 明细");
     p.fillRect(0, 1130, 900, 158, QColor("#edf3f8"));
     text(26, 1175, "仿真数据，仅供演示。模拟应力 = 声时差 × 1.5 MPa/ns，不能用于工件验收。");
-    text(26, 1215, "每点按最后一次采集统计，完整历次记录见 CSV。");
+    text(26, 1215, QString("每点按最后一次尝试统计，%1 点 × %2 帧，原始记录见 CSV。")
+        .arg(t.spec.length).arg(t.spec.repeats));
     text(26, 1255, "导出时间    " + QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss"), 17);
     return p.end();
 }
@@ -107,5 +108,42 @@ QString writeReport(const scan::Session &session, const QString &path, bool pdf,
     if (!file.open(QIODevice::WriteOnly)) return file.errorString();
     const bool ok = pdf ? writePdf(session, file, mode) : writeCsv(session.task(), file);
     if (!ok) return "生成文件失败，请检查磁盘空间";
+    return file.commit() ? QString{} : file.errorString();
+}
+
+QString writeComparison(const scan::Session &session, const QString &path)
+{
+    const auto &job = session.analysis();
+    if (!job.key || session.state() != scan::Session::Idle || !path.endsWith(".csv", Qt::CaseInsensitive))
+        return "无分析结果或文件扩展名错误";
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) return file.errorString();
+    QTextStream out(&file);
+    out.setGenerateByteOrderMark(true);
+    out.setRealNumberPrecision(15);
+    const auto &s = job.settings;
+    const auto &t = session.task();
+    out << "任务,分析版本,时间,算法,帧长,帧数,起点,窗长,半径,相关阈值,FIR_MHz,测点,尝试,"
+           "原状态,重算状态,原时差_ns,重算时差_ns,差值_ns,有效帧,标准差_ns,原始主频_MHz,原始谱质心_MHz,原始30至34MHz功率占比_pct\r\n";
+    for (const auto &row : job.rows) {
+        const auto &a = row.original.result, &b = row.revised.result;
+        out << job.task << ',' << job.key << ',' << job.created << (job.hasSpectrum ? ",1.2," : ",1.1,") << t.spec.length << ','
+            << t.spec.repeats << ',' << s.begin << ',' << s.width << ',' << s.radius << ','
+            << s.threshold << ',' << s.cutoff << ',' << row.point+1 << ',' << row.attempt << ','
+            << qualityText(a.quality) << ',' << qualityText(b.quality) << ',';
+        if (a.valid()) out << a.delay;
+        out << ',';
+        if (b.valid()) out << b.delay;
+        out << ',';
+        if (a.valid() && b.valid()) out << b.delay-a.delay;
+        out << ',' << row.revised.accepted << ',';
+        if (row.revised.accepted > 1) out << row.revised.deviation;
+        const auto &f = row.revised.frequency;
+        if (f.available()) out << ',' << f.peak << ',' << f.centroid << ',' << f.band;
+        else out << ",,,";
+        out << "\r\n";
+    }
+    out.flush();
+    if (out.status() != QTextStream::Ok) return "对比文件写入失败";
     return file.commit() ? QString{} : file.errorString();
 }

@@ -1,6 +1,7 @@
 #include "window.h"
 #include "plots.h"
 #include "report.h"
+#include "analysisdialog.h"
 #include <QComboBox>
 #include <QDateTime>
 #include <QFileDialog>
@@ -91,6 +92,8 @@ Window::Window(Session &s) : session(s)
     nav->addStretch();
     nav->addWidget(fresh = new QPushButton("＋ 新建任务"));
     nav->addWidget(archive = new QPushButton("历史记录"));
+    nav->addWidget(analyze = new QPushButton("离线分析"));
+    analyze->setObjectName("offline");
     nav->addWidget(save = new QPushButton("导出"));
     auto *menu = new QMenu(save);
     menu->addAction("测点明细  CSV", this, [this] { exportFile(false); });
@@ -115,10 +118,15 @@ Window::Window(Session &s) : session(s)
 
     auto *panel = card(left, 5);
     auto *top = row(panel, "测点分布");
-    top->addWidget(label("X / Y  ·  mm    黄斜线为待复测    "));
+    top->addWidget(label("mm  ·  黄斜线待复测"));
+    top->addWidget(layer = new QComboBox);
+    layer->addItems({"原始测点", "双线性估计", "局部 IDW 估计"});
+    layer->setToolTip("仅供趋势观察，缺测区域留空。报告始终输出离散测点。");
+    map = new PlateMap(session.task());
+    connect(layer, &QComboBox::currentIndexChanged, map, &PlateMap::rebuild);
     top->addWidget(mode = new QComboBox);
     mode->addItems({"声时差   Δt", "模拟应力", "信号质量"});
-    panel->addWidget(map = new PlateMap(session), 1);
+    panel->addWidget(map, 1);
     panel = card(left, 3);
     top = row(panel, "A 扫波形");
     top->addWidget(label("幅值 / ADC    时间 / μs      滚轮缩放 · 双击复位"));
@@ -134,6 +142,13 @@ Window::Window(Session &s) : session(s)
     row(panel, "区域  300 × 200 mm", "muted")->addWidget(step = new QComboBox);
     for (int mm : {5,10,20}) step->addItem(QString("步距 %1 mm").arg(mm), mm);
     step->setCurrentIndex(1);
+    panel->addWidget(sampling = new QComboBox);
+    sampling->setObjectName("sampling");
+    for (bool noise : {false, true})
+        for (int n : {512, 4096})
+            for (int count : {1, 4, 8})
+                sampling->addItem(QString("%1 点 × %2 帧   ·   %3").arg(n).arg(count)
+                    .arg(noise ? "32 MHz 干扰" : "常规"), QVariant::fromValue(Spec{n,count,noise}));
     panel->addWidget(progress = label(""));
     panel->addWidget(bar = new QProgressBar);
     bar->setFixedHeight(8);
@@ -168,22 +183,36 @@ Window::Window(Session &s) : session(s)
     connect(map, &PlateMap::picked, this, &Window::select);
     connect(attempt, &QComboBox::currentIndexChanged, this, &Window::showResult);
     connect(mode, &QComboBox::currentIndexChanged, this, [this](int i) {
-        map->mode = i;
+        map->mode = scan::Quantity(i);
+        if (i != 2) map->rebuild(layer->currentIndex());
+        if (i == 2) layer->setCurrentIndex(0);
+        layer->setEnabled(i != 2 && session.state() == Session::Idle && session.task().measured);
         map->update();
     });
-    connect(step, &QComboBox::activated, this, [this] { session.reset(step->currentData().toInt()); });
+    const auto configure = [this] {
+        session.reset(step->currentData().toInt(), sampling->currentData().value<Spec>());
+    };
+    connect(step, &QComboBox::activated, this, configure);
+    connect(sampling, &QComboBox::activated, this, configure);
     connect(fresh, &QPushButton::clicked, this, [this] {
         name->setText(QDateTime::currentDateTime().toString("'PL-'yyMMdd-HHmmss"));
-        session.reset(step->currentData().toInt());
+        session.reset(step->currentData().toInt(), sampling->currentData().value<Spec>());
         info->setText("就绪   ·   首次启动自动连接本机 TCP 模拟器，采集基准后逐点扫查");
     });
     connect(start, &QPushButton::clicked, this, [this] {
+        if (session.state() == Session::Loading) { session.cancel(); return; }
         if (session.state() == Session::Idle) session.start(name->text());
         else session.pause();
     });
     connect(link, &QPushButton::clicked, &s, &Session::breakLink);
     connect(retry, &QPushButton::clicked, this, [this] { session.start({}, selected); });
     connect(archive, &QPushButton::clicked, this, &Window::browse);
+    connect(&s, &Session::loaded, this, &Window::loaded);
+    connect(analyze, &QPushButton::clicked, this, [this] {
+        AnalysisDialog dialog(session, selected, this);
+        dialog.exec();
+        info->setText("离线分析已关闭   ·   当前显示原始测量");
+    });
     fresh->click();
 }
 
@@ -192,14 +221,20 @@ void Window::refresh(int latest)
     const auto &t = session.task();
     info->setToolTip({});
     const bool idle = session.state() == Session::Idle;
+    const bool loading = session.state() == Session::Loading;
+    const bool offline = session.state() == Session::Analyzing;
     const int total = t.grid.size();
     if (!t.key) selected = -1;
-    name->setEnabled(!t.key);
-    step->setEnabled(!t.key);
+    name->setEnabled(idle && !t.key);
+    step->setEnabled(idle && !t.key);
+    sampling->setEnabled(idle && !t.key);
+    analyze->setEnabled(idle && t.measured);
+    if (!idle || latest >= 0 || !t.key) layer->setCurrentIndex(0);
+    layer->setEnabled(idle && t.measured && mode->currentIndex() != 2);
     fresh->setEnabled(idle);
     archive->setEnabled(idle);
     save->setEnabled(idle && t.measured);
-    link->setEnabled(session.connected());
+    link->setEnabled(session.connected() && !offline && !loading);
     state->setText(!idle ? (session.state() == Session::Connecting ? "连接中" : "采集中") :
         t.good == total ? "已完成" : t.measured == total ? "待复测" : t.key ? "已暂停" : "待机");
     start->setText(!idle ? "暂停采集" : t.good == total ? "全部测点有效" :
@@ -209,8 +244,13 @@ void Window::refresh(int latest)
         .arg(t.measured).arg(total).arg(t.good).arg(t.measured-t.good));
     bar->setRange(0, total);
     bar->setValue(t.measured);
-    if (!idle) info->setText(QString("本机 TCP   ·   %1   ·   512 点 / 帧   ·   100 MS/s")
-        .arg(t.reference ? "基准已采集" : "等待基准"));
+    if (offline || loading) {
+        state->setText(loading ? "加载中" : "重算中");
+        start->setText(loading ? "取消加载" : "离线分析中");
+        start->setEnabled(loading);
+        info->setText(loading ? "正在校验原始波形…" : "正在离线重算，在线结果保持不变");
+    } else if (!idle) info->setText(QString("本机 TCP   ·   %1   ·   %2 点 × %3 帧   ·   100 MS/s")
+        .arg(t.reference ? "基准已采集" : "等待基准").arg(t.spec.length).arg(t.spec.repeats));
     select(latest >= 0 ? latest : selected);
 }
 
@@ -237,7 +277,10 @@ void Window::select(int id)
 void Window::showResult()
 {
     const auto &t = session.task();
+    const bool reset = trace->ref.has_value() != t.reference.has_value() ||
+        (t.reference && trace->ref && t.reference->size() != trace->ref->size());
     trace->ref = t.reference;
+    if (reset) trace->resetRange();
     trace->wave.reset();
     point->setText(selected < 0 ? "点击分布图查看测点" :
         QString("P%1     X %2 mm    Y %3 mm").arg(selected+1).arg(t.grid.x(selected)).arg(t.grid.y(selected)));
@@ -245,13 +288,20 @@ void Window::showResult()
     quality->setText("未采集");
     if (selected >= 0 && attempt->currentIndex() >= 0) {
         const auto &reading = t.points[selected][attempt->currentIndex()];
-        trace->wave = reading.wave;
+        auto raw = session.frame(selected, attempt->currentIndex()+1);
+        if (!raw.empty()) trace->wave = std::move(raw);
         const auto &r = reading.result;
         if (r.valid()) {
             delay->setText(QString::number(r.delay, 'f', 2) + " ns");
             quality->setText(QString("相关 %1   ·   模拟 %2 MPa")
                  .arg(r.correlation, 0, 'f', 3).arg(r.delay*demoFactor, 0, 'f', 1));
         } else quality->setText(qualityText(r.quality) + "，建议复测");
+        if (t.spec.repeats > 1) {
+            const QString sd = reading.accepted > 1
+                ? QString("    s = %1 ns").arg(reading.deviation,0,'f',2) : "";
+            quality->setText(quality->text() + QString("\n首帧预览 · 有效 %1/%2")
+                .arg(reading.accepted).arg(t.spec.repeats) + sd);
+        }
     }
     trace->update();
 }
@@ -265,17 +315,28 @@ void Window::browse()
     const auto choice = QInputDialog::getItem(this, "历史记录", "任务编号 / 创建时间 / 工件", names, 0, false);
     if (choice.isEmpty()) return;
     const int index = names.indexOf(choice);
-    if (index < 0 || !session.load(items[index].first)) {
-        info->setText("无法读取任务，请检查数据库或波形校验值");
+    if (index >= 0) session.loadAsync(items[index].first);
+}
+
+void Window::loaded(bool ok)
+{
+    if (!ok) {
+        info->setText("读取已取消或波形校验失败，保留当前任务");
         return;
     }
     const auto &t = session.task();
     select(-1);
     name->setText(t.name);
     step->setCurrentIndex(step->findData(t.grid.step));
+    for (int i = 0; i < sampling->count(); ++i) {
+        const auto cfg = sampling->itemData(i).value<Spec>();
+        if (cfg.length == t.spec.length && cfg.repeats == t.spec.repeats &&
+            cfg.interference == t.spec.interference) sampling->setCurrentIndex(i);
+    }
     for (int id = 0; id < t.grid.size(); ++id)
         if (!t.points[id].empty()) { select(id); break; }
-    info->setText("已从原始波形重新计算   ·   点击测点查看历次记录");
+    info->setText(t.legacy ? "旧版任务，按原始波形与默认参数重算   ·   点击查看历次记录" :
+                            "历史记录已校验   ·   可打开离线分析对比参数");
 }
 
 void Window::exportFile(bool pdf)

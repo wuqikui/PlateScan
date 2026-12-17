@@ -7,6 +7,7 @@ namespace scan {
 struct SampleJob {
     qint64 key;
     int id, attempt;
+    Spec spec;
     Wave reference, wave;
 };
 
@@ -16,11 +17,16 @@ public:
     ~ScanWorker() override;
     QString open(const QString &path);
     QList<QPair<qint64, QString>> tasks() const;
-    bool load(qint64 key, Task &out);
-    QString create(const QString &name, int step, qint64 &key);
+    bool load(qint64 key, Task &out, const std::atomic_bool &cancel);
+    Wave group(qint64 key, int id, int attempt, Spec spec);
+    Entries versions(qint64 task);
+    bool readVersion(qint64 key, const Task &task, Analysis &out);
+    QString run(Analysis &job, Spec spec, const Wave &ref, const std::atomic_bool &cancel);
+    QString create(const QString &name, int step, Spec spec, qint64 &key);
     void process(const SampleJob &job);
 signals:
-    void finished(int id, scan::Reading reading, QString error);
+    void progress(int completed);
+    void finished(int id, scan::Reading reading, scan::Wave first, QString error);
 private:
     QSqlDatabase db;
 };

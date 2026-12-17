@@ -12,12 +12,13 @@ int main(int argc, char **argv)
     }
     QApplication app(argc, argv);
     app.setApplicationName("PlateScan");
+    app.setApplicationVersion("1.2");
     app.setStyle("Fusion");
     app.setFont(QFont("Microsoft YaHei UI", 10));
     const auto dir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     QDir().mkpath(dir);
     scan::Session session;
-    const auto error = session.open(dir + "/scans-v1.sqlite");
+    const auto error = session.open(dir + "/scans-v2.sqlite");
     if (!error.isEmpty()) {
         QMessageBox::critical(nullptr, "无法打开检测记录", error);
         return 1;

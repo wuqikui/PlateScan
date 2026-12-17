@@ -19,14 +19,19 @@ Session::Session(QObject *parent) : QObject(parent), worker(new ScanWorker)
     worker->moveToThread(&processing);
     connect(&processing, &QThread::finished, worker, &QObject::deleteLater);
     connect(worker, &ScanWorker::finished, this, &Session::committed, Qt::QueuedConnection);
+    connect(worker, &ScanWorker::progress, this, &Session::progress, Qt::QueuedConnection);
     processing.start();
     connect(&device, &Device::ready, this, &Session::next);
     connect(&device, &Device::received, this, &Session::accept);
-    connect(&device, &Device::failed, this, &Session::stop);
+    connect(&device, &Device::failed, this, [this](const QString &reason) {
+        if (status == Loading || status == Analyzing) emit notice(reason);
+        else stop(reason);
+    });
 }
 
 Session::~Session()
 {
+    cancel();
     // 空操作排在最后一个采集任务之后。工作线程从不阻塞等待 GUI 回调。
     QMetaObject::invokeMethod(worker, [] {}, Qt::BlockingQueuedConnection);
     processing.quit();
@@ -53,20 +58,26 @@ bool Session::load(qint64 key)
     if (status != Idle) return false;
     Task loaded;
     bool ok = false;
-    QMetaObject::invokeMethod(worker, [&] { ok = worker->load(key, loaded); }, Qt::BlockingQueuedConnection);
+    canceled = false;
+    QMetaObject::invokeMethod(worker, [&] { ok = worker->load(key, loaded, canceled); }, Qt::BlockingQueuedConnection);
     if (!ok) return false;
-    current = std::move(loaded);
-    queue.clear();
-    emit changed();
+    replace(std::move(loaded));
     return true;
 }
 
-void Session::reset(int step)
+void Session::replace(Task task)
 {
-    if (status != Idle || (step != 5 && step != 10 && step != 20)) return;
-    current = Task(step);
+    current = std::move(task);
+    published = {};
+    cachedId = -1;
     queue.clear();
     emit changed();
+}
+
+void Session::reset(int step, Spec config)
+{
+    if (status != Idle || !config.valid() || (step != 5 && step != 10 && step != 20)) return;
+    replace(Task(step, config));
 }
 
 void Session::start(QString name, int singlePoint)
@@ -78,7 +89,8 @@ void Session::start(QString name, int singlePoint)
         QString error;
         qint64 key = 0;
         const int step = current.grid.step;
-        QMetaObject::invokeMethod(worker, [&] { error = worker->create(name, step, key); },
+        const Spec spec = current.spec;
+        QMetaObject::invokeMethod(worker, [&] { error = worker->create(name, step, spec, key); },
                                   Qt::BlockingQueuedConnection);
         if (!error.isEmpty()) { emit notice(error); return; }
         current.key = key;
@@ -110,8 +122,8 @@ void Session::next()
     const int id = current.reference ? queue.front() : -1;
     const int attempt = id < 0 ? 1 : int(current.points[id].size())+1;
     if (attempt > 1000) { stop("已达到单点采集次数上限"); return; }
-    if (id < 0) device.request(-1, 0, 0, 1);
-    else device.request(id, current.grid.x(id), current.grid.y(id), attempt);
+    if (id < 0) device.request(-1, 0, 0, 1, Spec{current.spec.length});
+    else device.request(id, current.grid.x(id), current.grid.y(id), attempt, current.spec);
 }
 
 void Session::accept(const Wave &wave)
@@ -121,13 +133,13 @@ void Session::accept(const Wave &wave)
     const int attempt = id < 0 ? 1 : int(current.points[id].size())+1;
     saving = true;
     // 只有收到提交回执才请求下一帧，队列中至多一个任务。
-    SampleJob job{current.key, id, attempt, current.reference.value_or(wave), wave};
+    SampleJob job{current.key, id, attempt, current.spec, current.reference.value_or(wave), wave};
     QMetaObject::invokeMethod(worker, [target = worker, job] { target->process(job); },
                               Qt::QueuedConnection);
     emit frameQueued(id);
 }
 
-void Session::committed(int id, const Reading &reading, const QString &error)
+void Session::committed(int id, const Reading &reading, const Wave &first, const QString &error)
 {
     Q_ASSERT(QThread::currentThread() == thread());
     saving = false;
@@ -136,9 +148,12 @@ void Session::committed(int id, const Reading &reading, const QString &error)
         stop(error);
         return;
     }
-    if (id < 0) current.reference = reading.wave;
+    if (id < 0) current.reference = first;
     else {
         current.append(id, reading);
+        cached = first;
+        cachedId = id;
+        cachedAttempt = int(current.points[id].size());
         queue.pop_front();
     }
     emit changed(id);
@@ -156,6 +171,7 @@ void Session::pause()
 
 void Session::breakLink()
 {
+    if (status == Loading || status == Analyzing) return;
     device.disconnectSimulator();
     stop("已断开模拟设备，重新开始将从未提交的测点继续");
 }
